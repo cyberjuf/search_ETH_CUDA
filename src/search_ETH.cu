@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <ctype.h>
+#include <chrono>
 
 #ifdef __CUDACC__
 #define HD __host__ __device__
@@ -177,10 +178,11 @@ HD static int check(const job *J, const affine *table, uint64_t idx) {
 #ifdef __CUDACC__
 #define BLOCK 256
 #define BATCH (1u << 20)
-__global__ void search(job J, const affine *table, uint64_t start, uint64_t total,
+__global__ void search(job J, const affine *table, uint64_t start, uint64_t count,
                        unsigned long long *found) {
-    uint64_t idx = start + (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < total && check(&J, table, idx)) atomicExch(found, (unsigned long long)idx);
+    uint64_t offset = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (offset < count && check(&J, table, start + offset))
+        atomicCAS(found, ~0ULL, (unsigned long long)(start + offset));
 }
 static void cuda_ok(cudaError_t e) {
     if (e != cudaSuccess) { fprintf(stderr, "CUDA: %s\n", cudaGetErrorString(e)); exit(1); }
@@ -199,6 +201,49 @@ static const char *read_line(const char *prompt, char *buf, int n) {
     buf[strcspn(buf, "\r\n ")] = 0;
     return (buf[0] == '0' && (buf[1] == 'x' || buf[1] == 'X')) ? buf + 2 : buf;
 }
+static double elapsed_seconds(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+static void format_duration(double seconds, char *out, size_t size) {
+    if (seconds < 0) seconds = 0;
+    uint64_t total = (uint64_t)(seconds + 0.5);
+    uint64_t days = total / 86400;
+    if (days >= 1000) {
+        static const char *suffix[] = {"k", "M", "G", "T"};
+        double scaled_days = (double)days;
+        int unit = -1;
+        do {
+            scaled_days /= 1000.0;
+            unit++;
+        } while (scaled_days >= 1000.0 && unit < 3);
+        snprintf(out, size, "%.2f%s d", scaled_days, suffix[unit]);
+        return;
+    }
+    uint64_t hours = (total / 3600) % 24;
+    uint64_t minutes = (total / 60) % 60;
+    uint64_t secs = total % 60;
+    if (days)
+        snprintf(out, size, "%llud %02llu:%02llu:%02llu",
+                 (unsigned long long)days, (unsigned long long)hours,
+                 (unsigned long long)minutes, (unsigned long long)secs);
+    else
+        snprintf(out, size, "%02llu:%02llu:%02llu",
+                 (unsigned long long)(total / 3600),
+                 (unsigned long long)minutes, (unsigned long long)secs);
+}
+static void format_count(uint64_t value, char *out, size_t size) {
+    static const char *suffix[] = {"k", "M", "G", "T"};
+    double scaled = (double)value;
+    int unit = -1;
+    while (scaled >= 1000.0 && unit < 3) {
+        scaled /= 1000.0;
+        unit++;
+    }
+    if (unit < 0)
+        snprintf(out, size, "%llu", (unsigned long long)value);
+    else
+        snprintf(out, size, "%.2f%s", scaled, suffix[unit]);
+}
 static void build_table(affine *table) {           // table[j*16+d] = d * 16^j * G
     affine B = {
         {{0x16F81798,0x59F2815B,0x2DCE28D9,0x029BFCDB,0xCE870B07,0x55A06295,0xF9DCBBAC,0x79BE667E}},
@@ -211,12 +256,112 @@ static void build_table(affine *table) {           // table[j*16+d] = d * 16^j *
     }
 }
 
-int main(void) {
+static void print_usage(const char *program) {
+    printf("Usage: %s [-H PRIVATE_KEY] [-a ETH_ADDRESS] [--help]\n", program);
+    puts("  -H PRIVATE_KEY  Key template; use ? for one unknown hex digit or a trailing * for the remaining suffix.");
+    puts("  -a ETH_ADDRESS  Ethereum address (40 hex digits, optional 0x prefix).");
+    puts("  --help          Show this help message.");
+    puts("Any input not supplied as an option is entered interactively.");
+}
+
+int main(int argc, char **argv) {
     static affine table[64 * 16];
     char kbuf[128], abuf[128];
-    const char *key = read_line("private key (แทนตัวที่หายด้วย ?): ", kbuf, sizeof kbuf);
-    const char *adr = read_line("แอดเดรสของคุณ: ", abuf, sizeof abuf);
+    const char *key_arg = NULL;
+    const char *address_arg = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "-H") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Option -H requires a private key template.\n");
+                print_usage(argv[0]);
+                return 2;
+            }
+            if (key_arg) {
+                fprintf(stderr, "Option -H may be specified only once.\n");
+                return 2;
+            }
+            key_arg = argv[++i];
+        } else if (strcmp(argv[i], "-a") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Option -a requires an Ethereum address.\n");
+                print_usage(argv[0]);
+                return 2;
+            }
+            if (address_arg) {
+                fprintf(stderr, "Option -a may be specified only once.\n");
+                return 2;
+            }
+            address_arg = argv[++i];
+        } else {
+            fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+
+    char *key;
+    if (key_arg) {
+        size_t arg_len = strlen(key_arg);
+        if (arg_len >= sizeof kbuf) {
+            puts("คีย์ยาวเกินไป");
+            return 1;
+        }
+        memcpy(kbuf, key_arg, arg_len + 1);
+        key = kbuf;
+    } else {
+        key = (char *)read_line("private key (ใช้ ? หรือ * ท้ายคีย์): ", kbuf, sizeof kbuf);
+    }
+    const char *adr;
+    if (address_arg) {
+        size_t arg_len = strlen(address_arg);
+        if (arg_len >= sizeof abuf) {
+            puts("แอดเดรสยาวเกินไป");
+            return 1;
+        }
+        memcpy(abuf, address_arg, arg_len + 1);
+        adr = (abuf[0] == '0' && (abuf[1] == 'x' || abuf[1] == 'X')) ? abuf + 2 : abuf;
+    } else {
+        adr = read_line("แอดเดรสของคุณ: ", abuf, sizeof abuf);
+    }
+    size_t key_len = strlen(key);
+    if (key_len && key[key_len - 1] == '*') {
+        size_t prefix_len = key_len - 1;
+        if (prefix_len >= 64) { puts("รูปแบบคีย์ไม่ถูกต้อง"); return 1; }
+        memset(key + prefix_len, '?', 64 - prefix_len);
+        key[64] = '\0';
+    }
     if (strlen(key) != 64 || strlen(adr) != 40) { puts("ความยาวไม่ถูกต้อง"); return 1; }
+    int missing_digits = 0;
+    for (int i = 0; i < 64; i++) if (key[i] == '?') missing_digits++;
+    if (missing_digits > 15) {
+        fprintf(stderr,
+                "คีย์มีตัวที่หาย %d ตัว (ต้องลอง 16^%d แบบ); รองรับสูงสุด 15 ตัว\n",
+                missing_digits, missing_digits);
+        return 1;
+    }
+
+#ifdef __CUDACC__
+    int device_count = 0;
+    cudaError_t device_status = cudaGetDeviceCount(&device_count);
+    if (device_status != cudaSuccess || device_count == 0) {
+        fprintf(stderr, "Backend: CUDA requested, but no usable NVIDIA GPU was found");
+        if (device_status != cudaSuccess)
+            fprintf(stderr, " (%s)", cudaGetErrorString(device_status));
+        fputc('\n', stderr);
+        return 1;
+    }
+    int device_id = 0;
+    cuda_ok(cudaGetDevice(&device_id));
+    cudaDeviceProp device_props;
+    cuda_ok(cudaGetDeviceProperties(&device_props, device_id));
+    printf("Backend: %s (device %d, compute capability %d.%d)\n",
+           device_props.name, device_id, device_props.major, device_props.minor);
+#else
+    puts("Backend: CPU (built without CUDA)");
+#endif
 
     job J; memset(&J, 0, sizeof J); J.base.inf = 1;
     for (int i = 0; i < 20; i++) {
@@ -228,7 +373,6 @@ int main(void) {
     for (int i = 0; i < 64; i++) {
         int j = 63 - i;                            // ตำแหน่ง nibble นับจากหลักต่ำสุด
         if (key[i] == '?') {
-            if (J.holes == 15) { puts("รองรับตัวที่หายสูงสุด 15 ตัว"); return 1; }
             J.pos[J.holes++] = j;
         } else {
             int d = hexval(key[i]);
@@ -237,7 +381,10 @@ int main(void) {
         }
     }
     uint64_t total = 1ULL << (4 * J.holes), hit = UINT64_MAX;
-    printf("ต้องลองสูงสุด %llu แบบ\n", (unsigned long long)total);
+    char total_text[40];
+    format_count(total, total_text, sizeof total_text);
+    printf("ต้องลองสูงสุด %s แบบ (%llu)\n", total_text, (unsigned long long)total);
+    const std::chrono::steady_clock::time_point search_start = std::chrono::steady_clock::now();
 
 #ifdef __CUDACC__
     affine *dtable; unsigned long long *dfound, found = ~0ULL;
@@ -245,19 +392,47 @@ int main(void) {
     cuda_ok(cudaMalloc(&dfound, sizeof found));
     cuda_ok(cudaMemcpy(dtable, table, sizeof table, cudaMemcpyHostToDevice));
     cuda_ok(cudaMemcpy(dfound, &found, sizeof found, cudaMemcpyHostToDevice));
-    for (uint64_t start = 0, n = 0; start < total && found == ~0ULL; start += BATCH, n++) {
-        search<<<BATCH / BLOCK, BLOCK>>>(J, dtable, start, total, dfound);
+    for (uint64_t start = 0; start < total && found == ~0ULL;) {
+        uint64_t count = total - start;
+        if (count > BATCH) count = BATCH;
+        unsigned int blocks = (unsigned int)((count + BLOCK - 1) / BLOCK);
+        search<<<blocks, BLOCK>>>(J, dtable, start, count, dfound);
         cuda_ok(cudaGetLastError());
         cuda_ok(cudaMemcpy(&found, dfound, sizeof found, cudaMemcpyDeviceToHost));
-        if (n % 100 == 99) { printf("\rลองแล้ว %.2f%%", 100.0 * (start + BATCH) / total); fflush(stdout); }
+        start += count;
+        if (found == ~0ULL) {
+            double elapsed = elapsed_seconds(search_start);
+            char eta[40];
+            double remaining = start ? elapsed * (double)(total - start) / (double)start : 0;
+            format_duration(remaining, eta, sizeof eta);
+            char elapsed_text[40];
+            format_duration(elapsed, elapsed_text, sizeof elapsed_text);
+            printf("\rลองแล้ว %.2f%% | ใช้เวลา %s | เหลือประมาณ %s",
+                   100.0 * (double)start / (double)total, elapsed_text, eta);
+            fflush(stdout);
+        }
     }
     hit = found;
 #else
-    for (uint64_t i = 0; i < total; i++)
+    for (uint64_t i = 0; i < total; i++) {
         if (check(&J, table, i)) { hit = i; break; }
+        if ((i & ((1ULL << 20) - 1)) == ((1ULL << 20) - 1) && i + 1 < total) {
+            double elapsed = elapsed_seconds(search_start);
+            char elapsed_text[40], eta[40];
+            uint64_t done = i + 1;
+            format_duration(elapsed, elapsed_text, sizeof elapsed_text);
+            format_duration(elapsed * (double)(total - done) / (double)done, eta, sizeof eta);
+            printf("\rTried %.2f%% | elapsed %s | ETA %s",
+                   100.0 * (double)done / (double)total, elapsed_text, eta);
+            fflush(stdout);
+        }
+    }
 #endif
 
-    if (hit == UINT64_MAX) { puts("\nไม่พบ ตรวจตำแหน่ง ? และแอดเดรสอีกครั้ง"); return 1; }
+    char elapsed_text[40];
+    format_duration(elapsed_seconds(search_start), elapsed_text, sizeof elapsed_text);
+    printf("\nSearch time: %s\n", elapsed_text);
+    if (hit == UINT64_MAX) { puts("ไม่พบ ตรวจตำแหน่ง ? และแอดเดรสอีกครั้ง"); return 1; }
     char out[65]; strcpy(out, key);
     for (int i = 0, h = 0; i < 64; i++)
         if (key[i] == '?') out[i] = "0123456789abcdef"[(hit >> (4 * h++)) & 15];

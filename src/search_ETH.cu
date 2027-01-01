@@ -1,11 +1,12 @@
 // กู้คีย์ Ethereum ที่หายบางตัว (รู้ตำแหน่ง และรู้แอดเดรสของกระเป๋า)
-// GPU: nvcc -O3 -o recover_gpu recover_gpu.cu
-// CPU (ไว้ทดสอบ): g++ -O3 -x c++ -o recover_cpu recover_gpu.cu
+// GPU: nvcc -O3 -o search_ETH_cli src/search_ETH.cu
+// CPU (ไว้ทดสอบ): g++ -std=c++14 -O3 -x c++ -o search_ETH_cpu src/search_ETH.cu
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <ctype.h>
+#include <math.h>
 #include <chrono>
 
 #ifdef __CUDACC__
@@ -122,24 +123,49 @@ HD static affine to_affine(jac p) {
 }
 
 // ---------- Keccak-256 ของ public key 64 ไบต์ ----------
+#define KECCAK_RC_INIT \
+    0x0000000000000001ULL,0x0000000000008082ULL,0x800000000000808aULL,0x8000000080008000ULL, \
+    0x000000000000808bULL,0x0000000080000001ULL,0x8000000080008081ULL,0x8000000000008009ULL, \
+    0x000000000000008aULL,0x0000000000000088ULL,0x0000000080008009ULL,0x000000008000000aULL, \
+    0x000000008000808bULL,0x800000000000008bULL,0x8000000000008089ULL,0x8000000000008003ULL, \
+    0x8000000000008002ULL,0x8000000000000080ULL,0x000000000000800aULL,0x800000008000000aULL, \
+    0x8000000080008081ULL,0x8000000000008080ULL,0x0000000080000001ULL,0x8000000080008008ULL
+#define KECCAK_ROT_INIT \
+    1,3,6,10,15,21,28,36,45,55,2,14,27,41,56,8,25,43,62,18,39,61,20,44
+#define KECCAK_PI_INIT \
+    10,7,11,17,18,3,5,16,8,21,24,4,15,23,19,13,12,2,20,14,22,9,6,1
+
+#ifdef __CUDACC__
+__device__ __constant__ static const uint64_t D_KECCAK_RC[24] = { KECCAK_RC_INIT };
+__device__ __constant__ static const int D_KECCAK_ROT[24] = { KECCAK_ROT_INIT };
+__device__ __constant__ static const int D_KECCAK_PI[24] = { KECCAK_PI_INIT };
+__device__ __constant__ affine d_hole_table[15 * 16];
+#endif
+
+#ifndef __CUDA_ARCH__
+static const uint64_t H_KECCAK_RC[24] = { KECCAK_RC_INIT };
+static const int H_KECCAK_ROT[24] = { KECCAK_ROT_INIT };
+static const int H_KECCAK_PI[24] = { KECCAK_PI_INIT };
+#endif
+
 HD static uint64_t rol(uint64_t x, int n) { return (x << n) | (x >> (64 - n)); }
 HD static uint64_t lane(const fe *a, int i) {      // 8 ไบต์ลำดับที่ i (big-endian) อ่านแบบ little-endian
     uint64_t w = ((uint64_t)a->v[7 - 2 * i] << 32) | a->v[6 - 2 * i], r = 0;
     for (int b = 0; b < 8; b++) r = (r << 8) | ((w >> (8 * b)) & 0xff);
     return r;
 }
-HD static void eth_address(const affine *p, uint8_t out[20]) {
-    const uint64_t RC[24] = {
-        0x0000000000000001ULL,0x0000000000008082ULL,0x800000000000808aULL,0x8000000080008000ULL,
-        0x000000000000808bULL,0x0000000080000001ULL,0x8000000080008081ULL,0x8000000000008009ULL,
-        0x000000000000008aULL,0x0000000000000088ULL,0x0000000080008009ULL,0x000000008000000aULL,
-        0x000000008000808bULL,0x800000000000008bULL,0x8000000000008089ULL,0x8000000000008003ULL,
-        0x8000000000008002ULL,0x8000000000000080ULL,0x000000000000800aULL,0x800000008000000aULL,
-        0x8000000080008081ULL,0x8000000000008080ULL,0x0000000080000001ULL,0x8000000080008008ULL};
-    const int ROT[24] = {1,3,6,10,15,21,28,36,45,55,2,14,27,41,56,8,25,43,62,18,39,61,20,44};
-    const int PI[24]  = {10,7,11,17,18,3,5,16,8,21,24,4,15,23,19,13,12,2,20,14,22,9,6,1};
+HD static int matches_address(const fe *px, const fe *py, const uint8_t target[20]) {
+#ifdef __CUDA_ARCH__
+    const uint64_t *RC = D_KECCAK_RC;
+    const int *ROT = D_KECCAK_ROT;
+    const int *PI = D_KECCAK_PI;
+#else
+    const uint64_t *RC = H_KECCAK_RC;
+    const int *ROT = H_KECCAK_ROT;
+    const int *PI = H_KECCAK_PI;
+#endif
     uint64_t s[25] = {0}, c[5];
-    for (int i = 0; i < 4; i++) { s[i] = lane(&p->x, i); s[4 + i] = lane(&p->y, i); }
+    for (int i = 0; i < 4; i++) { s[i] = lane(px, i); s[4 + i] = lane(py, i); }
     s[8] = 0x01; s[16] = 0x8000000000000000ULL;
     for (int round = 0; round < 24; round++) {
         for (int i = 0; i < 5; i++) c[i] = s[i] ^ s[i+5] ^ s[i+10] ^ s[i+15] ^ s[i+20];
@@ -149,40 +175,105 @@ HD static void eth_address(const affine *p, uint8_t out[20]) {
         }
         uint64_t t = s[1];
         for (int i = 0; i < 24; i++) { uint64_t n = s[PI[i]]; s[PI[i]] = rol(t, ROT[i]); t = n; }
-        for (int j = 0; j < 25; j += 5) {
-            for (int i = 0; i < 5; i++) c[i] = s[j + i];
-            for (int i = 0; i < 5; i++) s[j + i] = c[i] ^ (~c[(i + 1) % 5] & c[(i + 2) % 5]);
+        if (round == 23) {
+            // Only bytes 12..31 (lanes s[1..3]) are used for the Ethereum address.
+            for (int i = 0; i < 5; i++) c[i] = s[i];
+            for (int i = 1; i <= 3; i++) s[i] = c[i] ^ (~c[(i + 1) % 5] & c[(i + 2) % 5]);
+        } else {
+            for (int j = 0; j < 25; j += 5) {
+                for (int i = 0; i < 5; i++) c[i] = s[j + i];
+                for (int i = 0; i < 5; i++) s[j + i] = c[i] ^ (~c[(i + 1) % 5] & c[(i + 2) % 5]);
+            }
+            s[0] ^= RC[round];
         }
-        s[0] ^= RC[round];
     }
-    for (int i = 0; i < 20; i++) out[i] = (uint8_t)(s[(12 + i) / 8] >> (8 * ((12 + i) % 8)));
-}
-
-// ---------- ทดสอบคีย์หนึ่งตัว ----------
-typedef struct { jac base; int holes; int pos[16]; uint8_t target[20]; } job;
-
-HD static int check(const job *J, const affine *table, uint64_t idx) {
-    jac p = J->base;
-    for (int h = 0; h < J->holes; h++) {
-        int d = (int)((idx >> (4 * h)) & 15);
-        if (d) p = jadd(p, table[J->pos[h] * 16 + d]);
+    for (int i = 0; i < 20; i++) {
+        uint8_t byte = (uint8_t)(s[(12 + i) / 8] >> (8 * ((12 + i) % 8)));
+        if (byte != target[i]) return 0;
     }
-    if (p.inf) return 0;
-    affine a = to_affine(p);
-    uint8_t addr[20];
-    eth_address(&a, addr);
-    for (int i = 0; i < 20; i++) if (addr[i] != J->target[i]) return 0;
     return 1;
 }
 
+// ---------- ทดสอบกลุ่มคีย์ 16 ตัวด้วย Montgomery batch inversion ----------
+typedef struct { jac base; int holes; uint8_t target[20]; } job;
+
+// Checks candidates (group_idx << 4) | d for d = 0..15 (requires J->holes >= 1).
+// Returns matching d in [0, 15], or -1 if none match.
+HD static int check_group16(const job *J, const affine *table, uint64_t group_idx) {
+    jac p = J->base;
+    for (int h = 1; h < J->holes; h++) {
+        int d = (int)((group_idx >> (4 * (h - 1))) & 15);
+        if (d) p = jadd(p, table[h * 16 + d]);
+    }
+
+    if (p.inf) {
+        // d == 0 is the point at infinity (invalid key); d = 1..15 are Q_d directly.
+        for (int d = 1; d < 16; d++) {
+            const affine *q = &table[d];
+            if (matches_address(&q->x, &q->y, J->target)) return d;
+        }
+        return -1;
+    }
+
+    // Batch-invert H_1..H_15 (where H_d = qx_d * Z^2 - X) and Z with a single finv.
+    // Zero denominators (base_g == +-Q_d) are replaced by 1 and handled explicitly below.
+    const fe one = {{1, 0, 0, 0, 0, 0, 0, 0}};
+    fe zz = fmul(p.z, p.z);
+    fe zzz = fmul(p.z, zz);
+    fe prod[15];
+    fe acc = one;
+    for (int d = 1; d < 16; d++) {
+        fe H = fsub(fmul(table[d].x, zz), p.x);
+        if (!fzero(H)) acc = fmul(acc, H);
+        prod[d - 1] = acc;
+    }
+
+    fe inv_all = finv(fmul(prod[14], p.z));
+    fe inv_z = fmul(inv_all, prod[14]);
+    inv_all = fmul(inv_all, p.z);
+
+    fe inv_z2 = fmul(inv_z, inv_z);
+    fe inv_z3 = fmul(inv_z2, inv_z);
+    fe x0 = fmul(p.x, inv_z2);
+    fe y0 = fmul(p.y, inv_z3);
+
+    if (matches_address(&x0, &y0, J->target)) return 0;
+
+    for (int d = 15; d >= 1; d--) {
+        const affine *q = &table[d];
+        fe H = fsub(fmul(q->x, zz), p.x);
+        fe R = fsub(fmul(q->y, zzz), p.y);
+        if (fzero(H)) {
+            if (fzero(R)) {
+                jac qj = {q->x, q->y, one, 0};
+                affine doubled = to_affine(jdouble(qj));
+                if (matches_address(&doubled.x, &doubled.y, J->target)) return d;
+            }
+            continue;
+        }
+        fe inv_H = (d > 1) ? fmul(inv_all, prod[d - 2]) : inv_all;
+        inv_all = fmul(inv_all, H);
+        fe m = fmul(fmul(R, inv_H), inv_z);
+        fe rx = fsub(fsub(fmul(m, m), x0), q->x);
+        fe ry = fsub(fmul(m, fsub(x0, rx)), y0);
+        if (matches_address(&rx, &ry, J->target)) return d;
+    }
+    return -1;
+}
+
 #ifdef __CUDACC__
-#define BLOCK 256
-#define BATCH (1u << 20)
-__global__ void search(job J, const affine *table, uint64_t start, uint64_t count,
-                       unsigned long long *found) {
+#define BLOCK 128
+#define GROUP_BATCH (1u << 16) // 65,536 groups * 16 candidates = 1,048,576 candidates/batch
+__global__ void search_groups(job J, uint64_t group_start, uint64_t group_count,
+                              unsigned long long *found) {
     uint64_t offset = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (offset < count && check(&J, table, start + offset))
-        atomicCAS(found, ~0ULL, (unsigned long long)(start + offset));
+    if (offset >= group_count) return;
+    uint64_t group_idx = group_start + offset;
+    int match_d = check_group16(&J, d_hole_table, group_idx);
+    if (match_d >= 0) {
+        unsigned long long candidate = (unsigned long long)((group_idx << 4) | (uint64_t)match_d);
+        atomicCAS(found, ~0ULL, candidate);
+    }
 }
 static void cuda_ok(cudaError_t e) {
     if (e != cudaSuccess) { fprintf(stderr, "CUDA: %s\n", cudaGetErrorString(e)); exit(1); }
@@ -195,22 +286,35 @@ static int hexval(char c) {
     c = (char)tolower((unsigned char)c);
     return (c >= 'a' && c <= 'f') ? c - 'a' + 10 : -1;
 }
-static const char *read_line(const char *prompt, char *buf, int n) {
+static char *strip_whitespace_and_prefix(char *buf) {
+    size_t len = strlen(buf);
+    while (len && isspace((unsigned char)buf[len - 1])) buf[--len] = '\0';
+    char *s = buf;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    return s;
+}
+static char *read_line(const char *prompt, char *buf, int n) {
     printf("%s", prompt); fflush(stdout);
     if (!fgets(buf, n, stdin)) exit(1);
-    buf[strcspn(buf, "\r\n ")] = 0;
-    return (buf[0] == '0' && (buf[1] == 'x' || buf[1] == 'X')) ? buf + 2 : buf;
+    return strip_whitespace_and_prefix(buf);
 }
 static double elapsed_seconds(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
+static uint64_t safe_rate(uint64_t done, double elapsed) {
+    if (!(elapsed > 0.0) || !isfinite(elapsed)) return 0;
+    double r = (double)done / elapsed;
+    if (!isfinite(r) || r <= 0.0) return 0;
+    if (r >= 1.8e19) return UINT64_MAX;
+    return (uint64_t)r;
+}
 static void format_duration(double seconds, char *out, size_t size) {
-    if (seconds < 0) seconds = 0;
-    uint64_t total = (uint64_t)(seconds + 0.5);
-    uint64_t days = total / 86400;
-    if (days >= 1000) {
+    if (!isfinite(seconds) || seconds < 0.0) seconds = 0.0;
+    double days_d = seconds / 86400.0;
+    if (days_d >= 1000.0) {
         static const char *suffix[] = {"k", "M", "G", "T"};
-        double scaled_days = (double)days;
+        double scaled_days = days_d;
         int unit = -1;
         do {
             scaled_days /= 1000.0;
@@ -219,6 +323,8 @@ static void format_duration(double seconds, char *out, size_t size) {
         snprintf(out, size, "%.2f%s d", scaled_days, suffix[unit]);
         return;
     }
+    uint64_t total = (uint64_t)(seconds + 0.5);
+    uint64_t days = total / 86400;
     uint64_t hours = (total / 3600) % 24;
     uint64_t minutes = (total / 60) % 60;
     uint64_t secs = total % 60;
@@ -257,15 +363,37 @@ static void build_table(affine *table) {           // table[j*16+d] = d * 16^j *
 }
 
 static void print_usage(const char *program) {
-    printf("Usage: %s [-H PRIVATE_KEY] [-a ETH_ADDRESS] [--help]\n", program);
-    puts("  -H PRIVATE_KEY  Key template; use ? for one unknown hex digit or a trailing * for the remaining suffix.");
+    printf("Usage: %s [-H PRIVATE_KEY] [-a ETH_ADDRESS] [--gui] [--help]\n", program);
+    puts("  -H PRIVATE_KEY  Key template (optional 0x prefix); use ? for one unknown hex digit or a trailing * for the remaining suffix.");
     puts("  -a ETH_ADDRESS  Ethereum address (40 hex digits, optional 0x prefix).");
+    puts("  --gui           Emit machine-readable status records on stderr for the GUI frontend.");
     puts("  --help          Show this help message.");
     puts("Any input not supplied as an option is entered interactively.");
 }
 
+static void report_progress(uint64_t done, uint64_t total,
+                            std::chrono::steady_clock::time_point search_start,
+                            int gui_mode) {
+    double elapsed = elapsed_seconds(search_start);
+    char eta[40], elapsed_text[40], rate_text[48];
+    double remaining = done ? elapsed * (double)(total - done) / (double)done : 0.0;
+    format_duration(remaining, eta, sizeof eta);
+    format_duration(elapsed, elapsed_text, sizeof elapsed_text);
+    format_count(safe_rate(done, elapsed), rate_text, sizeof rate_text);
+    strcat(rate_text, " keys/s");
+    if (gui_mode) {
+        fprintf(stderr, "@GUI|PROGRESS|%s|%s|%s\n", elapsed_text, eta, rate_text);
+        fflush(stderr);
+    } else {
+        printf("\rลองแล้ว %.2f%% | ใช้เวลา %s | เหลือประมาณ %s",
+               100.0 * (double)done / (double)total, elapsed_text, eta);
+        fflush(stdout);
+    }
+}
+
 int main(int argc, char **argv) {
     static affine table[64 * 16];
+    static affine hole_table[15 * 16];
     char kbuf[128], abuf[128];
     const char *key_arg = NULL;
     const char *address_arg = NULL;
@@ -309,36 +437,61 @@ int main(int argc, char **argv) {
     if (key_arg) {
         size_t arg_len = strlen(key_arg);
         if (arg_len >= sizeof kbuf) {
-            puts("คีย์ยาวเกินไป");
+            fprintf(stderr, "คีย์ยาวเกินไป\n");
             return 1;
         }
         memcpy(kbuf, key_arg, arg_len + 1);
-        key = kbuf;
+        key = strip_whitespace_and_prefix(kbuf);
     } else {
-        key = (char *)read_line("private key (ใช้ ? หรือ * ท้ายคีย์): ", kbuf, sizeof kbuf);
+        key = read_line("private key (ใช้ ? หรือ * ท้ายคีย์): ", kbuf, sizeof kbuf);
     }
     const char *adr;
     if (address_arg) {
         size_t arg_len = strlen(address_arg);
         if (arg_len >= sizeof abuf) {
-            puts("แอดเดรสยาวเกินไป");
+            fprintf(stderr, "แอดเดรสยาวเกินไป\n");
             return 1;
         }
         memcpy(abuf, address_arg, arg_len + 1);
-        adr = (abuf[0] == '0' && (abuf[1] == 'x' || abuf[1] == 'X')) ? abuf + 2 : abuf;
+        adr = strip_whitespace_and_prefix(abuf);
     } else {
         adr = read_line("แอดเดรสของคุณ: ", abuf, sizeof abuf);
     }
+
     size_t key_len = strlen(key);
     if (key_len && key[key_len - 1] == '*') {
         size_t prefix_len = key_len - 1;
-        if (prefix_len >= 64) { puts("รูปแบบคีย์ไม่ถูกต้อง"); return 1; }
+        if (prefix_len >= 64) {
+            fprintf(stderr, "รูปแบบคีย์ไม่ถูกต้อง\n");
+            return 1;
+        }
         memset(key + prefix_len, '?', 64 - prefix_len);
         key[64] = '\0';
     }
-    if (strlen(key) != 64 || strlen(adr) != 40) { puts("ความยาวไม่ถูกต้อง"); return 1; }
+    if (strlen(key) != 64 || strlen(adr) != 40) {
+        fprintf(stderr, "ความยาวไม่ถูกต้อง\n");
+        return 1;
+    }
+
+    job J; memset(&J, 0, sizeof J); J.base.inf = 1;
+    for (int i = 0; i < 20; i++) {
+        int h = hexval(adr[2 * i]), l = hexval(adr[2 * i + 1]);
+        if (h < 0 || l < 0) {
+            fprintf(stderr, "แอดเดรสไม่ถูกต้อง\n");
+            return 1;
+        }
+        J.target[i] = (uint8_t)(h * 16 + l);
+    }
+
     int missing_digits = 0;
-    for (int i = 0; i < 64; i++) if (key[i] == '?') missing_digits++;
+    for (int i = 0; i < 64; i++) {
+        if (key[i] == '?') {
+            missing_digits++;
+        } else if (hexval(key[i]) < 0) {
+            fprintf(stderr, "คีย์ไม่ถูกต้อง\n");
+            return 1;
+        }
+    }
     if (missing_digits > 15) {
         fprintf(stderr,
                 "คีย์มีตัวที่หาย %d ตัว (ต้องลอง 16^%d แบบ); รองรับสูงสุด 15 ตัว\n",
@@ -370,23 +523,19 @@ int main(int argc, char **argv) {
     if (gui_mode) fprintf(stderr, "@GUI|DEVICE|CPU (built without CUDA)\n");
 #endif
 
-    job J; memset(&J, 0, sizeof J); J.base.inf = 1;
-    for (int i = 0; i < 20; i++) {
-        int h = hexval(adr[2 * i]), l = hexval(adr[2 * i + 1]);
-        if (h < 0 || l < 0) { puts("แอดเดรสไม่ถูกต้อง"); return 1; }
-        J.target[i] = (uint8_t)(h * 16 + l);
-    }
     build_table(table);
+    memset(hole_table, 0, sizeof hole_table);
     for (int i = 0; i < 64; i++) {
         int j = 63 - i;                            // ตำแหน่ง nibble นับจากหลักต่ำสุด
         if (key[i] == '?') {
-            J.pos[J.holes++] = j;
+            memcpy(&hole_table[J.holes * 16], &table[j * 16], sizeof(affine) * 16);
+            J.holes++;
         } else {
             int d = hexval(key[i]);
-            if (d < 0) { puts("คีย์ไม่ถูกต้อง"); return 1; }
             if (d) J.base = jadd(J.base, table[j * 16 + d]);
         }
     }
+
     uint64_t total = 1ULL << (4 * J.holes), hit = UINT64_MAX;
     char total_text[40];
     format_count(total, total_text, sizeof total_text);
@@ -395,64 +544,41 @@ int main(int argc, char **argv) {
         fprintf(stderr, "@GUI|TOTAL|%s|%llu\n", total_text, (unsigned long long)total);
     const std::chrono::steady_clock::time_point search_start = std::chrono::steady_clock::now();
 
+    if (J.holes == 0) {
+        if (!J.base.inf) {
+            affine a = to_affine(J.base);
+            if (matches_address(&a.x, &a.y, J.target)) hit = 0;
+        }
+    } else {
+        uint64_t total_groups = total >> 4;
 #ifdef __CUDACC__
-    affine *dtable; unsigned long long *dfound, found = ~0ULL;
-    cuda_ok(cudaMalloc(&dtable, sizeof table));
-    cuda_ok(cudaMalloc(&dfound, sizeof found));
-    cuda_ok(cudaMemcpy(dtable, table, sizeof table, cudaMemcpyHostToDevice));
-    cuda_ok(cudaMemcpy(dfound, &found, sizeof found, cudaMemcpyHostToDevice));
-    for (uint64_t start = 0; start < total && found == ~0ULL;) {
-        uint64_t count = total - start;
-        if (count > BATCH) count = BATCH;
-        unsigned int blocks = (unsigned int)((count + BLOCK - 1) / BLOCK);
-        search<<<blocks, BLOCK>>>(J, dtable, start, count, dfound);
-        cuda_ok(cudaGetLastError());
-        cuda_ok(cudaMemcpy(&found, dfound, sizeof found, cudaMemcpyDeviceToHost));
-        start += count;
-        if (found == ~0ULL) {
-            double elapsed = elapsed_seconds(search_start);
-            char eta[40];
-            double remaining = start ? elapsed * (double)(total - start) / (double)start : 0;
-            format_duration(remaining, eta, sizeof eta);
-            char elapsed_text[40];
-            format_duration(elapsed, elapsed_text, sizeof elapsed_text);
-            char rate_text[48];
-            format_count(elapsed > 0 ? (uint64_t)((double)start / elapsed) : 0,
-                         rate_text, sizeof rate_text);
-            strcat(rate_text, " keys/s");
-            printf("\rลองแล้ว %.2f%% | ใช้เวลา %s | เหลือประมาณ %s",
-                   100.0 * (double)start / (double)total, elapsed_text, eta);
-            fflush(stdout);
-            if (gui_mode) {
-                fprintf(stderr, "@GUI|PROGRESS|%s|%s|%s\n", elapsed_text, eta, rate_text);
-                fflush(stderr);
-            }
+        unsigned long long *dfound = NULL, found = ~0ULL;
+        cuda_ok(cudaMemcpyToSymbol(d_hole_table, hole_table,
+                                   sizeof(affine) * 16 * (size_t)J.holes));
+        cuda_ok(cudaMalloc(&dfound, sizeof found));
+        cuda_ok(cudaMemcpy(dfound, &found, sizeof found, cudaMemcpyHostToDevice));
+        for (uint64_t gstart = 0; gstart < total_groups && found == ~0ULL;) {
+            uint64_t gcount = total_groups - gstart;
+            if (gcount > GROUP_BATCH) gcount = GROUP_BATCH;
+            unsigned int blocks = (unsigned int)((gcount + BLOCK - 1) / BLOCK);
+            search_groups<<<blocks, BLOCK>>>(J, gstart, gcount, dfound);
+            cuda_ok(cudaGetLastError());
+            cuda_ok(cudaMemcpy(&found, dfound, sizeof found, cudaMemcpyDeviceToHost));
+            gstart += gcount;
+            if (found == ~0ULL)
+                report_progress(gstart << 4, total, search_start, gui_mode);
         }
-    }
-    hit = found;
+        cuda_ok(cudaFree(dfound));
+        hit = found;
 #else
-    for (uint64_t i = 0; i < total; i++) {
-        if (check(&J, table, i)) { hit = i; break; }
-        if ((i & ((1ULL << 20) - 1)) == ((1ULL << 20) - 1) && i + 1 < total) {
-            double elapsed = elapsed_seconds(search_start);
-            char elapsed_text[40], eta[40];
-            uint64_t done = i + 1;
-            format_duration(elapsed, elapsed_text, sizeof elapsed_text);
-            format_duration(elapsed * (double)(total - done) / (double)done, eta, sizeof eta);
-            char rate_text[48];
-            format_count(elapsed > 0 ? (uint64_t)((double)done / elapsed) : 0,
-                         rate_text, sizeof rate_text);
-            strcat(rate_text, " keys/s");
-            printf("\rTried %.2f%% | elapsed %s | ETA %s",
-                   100.0 * (double)done / (double)total, elapsed_text, eta);
-            fflush(stdout);
-            if (gui_mode) {
-                fprintf(stderr, "@GUI|PROGRESS|%s|%s|%s\n", elapsed_text, eta, rate_text);
-                fflush(stderr);
-            }
+        for (uint64_t g = 0; g < total_groups; g++) {
+            int match_d = check_group16(&J, hole_table, g);
+            if (match_d >= 0) { hit = (g << 4) | (uint64_t)match_d; break; }
+            if ((g & ((1ULL << 16) - 1)) == ((1ULL << 16) - 1) && g + 1 < total_groups)
+                report_progress((g + 1) << 4, total, search_start, gui_mode);
         }
-    }
 #endif
+    }
 
     char elapsed_text[40];
     format_duration(elapsed_seconds(search_start), elapsed_text, sizeof elapsed_text);

@@ -7,6 +7,7 @@
 #include <wx/timer.h>
 #include <cerrno>
 #include <cstring>
+#include <string>
 #ifdef __WXMSW__
 #include <windows.h>
 #else
@@ -25,13 +26,23 @@ enum {
     ID_HELP_LICENSE
 };
 
-bool ForceStopProcess(long process_id) {
+bool StopProcess(long process_id, bool force) {
 #ifdef __WXMSW__
-    return wxProcess::Kill(process_id, wxSIGKILL, wxKILL_CHILDREN) == wxKILL_OK;
+    wxSignal sig = force ? wxSIGKILL : wxSIGTERM;
+    return wxProcess::Kill(process_id, sig, wxKILL_CHILDREN) == wxKILL_OK;
 #else
-    if (kill(static_cast<pid_t>(process_id), SIGKILL) == 0) return true;
+    int sig = force ? SIGKILL : SIGTERM;
+    if (kill(static_cast<pid_t>(process_id), sig) == 0) return true;
     return errno == ESRCH;
 #endif
+}
+
+wxString DecodeLineUtf8(const std::string &raw) {
+    if (raw.empty()) return wxString();
+    wxString decoded = wxString::FromUTF8(raw.data(), raw.size());
+    if (decoded.empty())
+        decoded = wxString::From8BitData(raw.data(), raw.size());
+    return decoded;
 }
 
 class SearchFrame final : public wxFrame {
@@ -71,13 +82,15 @@ public:
 
         fields->Add(new wxStaticText(panel, wxID_ANY, "Private key template"),
                     0, wxALIGN_CENTER_VERTICAL);
-        key_input_ = new wxTextCtrl(panel, wxID_ANY);
+        key_input_ = new wxTextCtrl(panel, wxID_ANY, wxEmptyString,
+                                    wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
         key_input_->SetHint("64 hex digits; ? for one digit; trailing * for suffix");
         fields->Add(key_input_, 1, wxEXPAND);
 
         fields->Add(new wxStaticText(panel, wxID_ANY, "Ethereum address"),
                     0, wxALIGN_CENTER_VERTICAL);
-        address_input_ = new wxTextCtrl(panel, wxID_ANY);
+        address_input_ = new wxTextCtrl(panel, wxID_ANY, wxEmptyString,
+                                        wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
         address_input_->SetHint("40 hex digits, with optional 0x prefix");
         fields->Add(address_input_, 1, wxEXPAND);
 
@@ -104,12 +117,15 @@ public:
         output_ = new wxTextCtrl(panel, wxID_ANY, wxEmptyString,
                                  wxDefaultPosition, wxDefaultSize,
                                  wxTE_MULTILINE | wxTE_READONLY | wxTE_DONTWRAP);
+        output_->SetFont(wxFont(wxFontInfo(10).Family(wxFONTFAMILY_TELETYPE)));
         log_box->Add(output_, 1, wxEXPAND | wxALL, 8);
         root->Add(log_box, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 12);
         panel->SetSizer(root);
 
         Bind(wxEVT_TOOL, &SearchFrame::OnStartSearch, this, ID_START_SEARCH);
         Bind(wxEVT_TOOL, &SearchFrame::OnStopSearch, this, ID_STOP_SEARCH);
+        key_input_->Bind(wxEVT_TEXT_ENTER, &SearchFrame::OnStartSearch, this);
+        address_input_->Bind(wxEVT_TEXT_ENTER, &SearchFrame::OnStartSearch, this);
         Bind(wxEVT_TIMER, &SearchFrame::OnOutputTimer, this, ID_OUTPUT_TIMER);
         Bind(wxEVT_END_PROCESS, &SearchFrame::OnProcessEnded, this, ID_SEARCH_PROCESS);
         Bind(wxEVT_MENU, &SearchFrame::OnAbout, this, ID_HELP_ABOUT);
@@ -169,9 +185,26 @@ private:
     }
 
     void SetIconFromPng() {
-        wxFileName icon_path(wxStandardPaths::Get().GetExecutablePath());
-        icon_path.SetFullName("Search_ETH.png");
-        wxImage image(icon_path.GetFullPath(), wxBITMAP_TYPE_PNG);
+        wxFileName exe_path(wxStandardPaths::Get().GetExecutablePath());
+        wxString exe_dir = exe_path.GetPath();
+
+        // Check next to executable (build tree) and installed XDG icon path.
+        wxString candidates[] = {
+            wxFileName(exe_dir, "Search_ETH.png").GetFullPath(),
+            wxFileName(exe_dir, "search_ETH.png").GetFullPath(),
+            wxFileName(exe_dir + "/../share/icons/hicolor/256x256/apps", "search_ETH.png").GetFullPath()
+        };
+
+        wxImage image;
+        for (const wxString &candidate : candidates) {
+            if (wxFileName::FileExists(candidate)) {
+                wxImage loaded(candidate, wxBITMAP_TYPE_PNG);
+                if (loaded.IsOk()) {
+                    image = loaded;
+                    break;
+                }
+            }
+        }
         if (!image.IsOk()) return;
 
         wxIconBundle icons;
@@ -186,6 +219,13 @@ private:
             SetIcon(icons.GetIcon(wxSize(32, 32)));
             SetIcons(icons);
         }
+    }
+
+    void SetControlsRunning(bool running) {
+        toolbar_->EnableTool(ID_START_SEARCH, !running);
+        toolbar_->EnableTool(ID_STOP_SEARCH, running);
+        key_input_->Enable(!running);
+        address_input_->Enable(!running);
     }
 
     void HandleOutputLine(wxString line, bool machine_stream) {
@@ -220,28 +260,35 @@ private:
             } else if (type == "ELAPSED") {
                 elapsed_value_->SetValue(value);
             } else if (type == "RESULT") {
-                result_value_->SetValue(value == "NOT_FOUND" ? "No key found" : value);
+                not_found_ = (value == "NOT_FOUND");
+                result_value_->SetValue(not_found_ ? "No key found" : value);
             }
             return;
         }
         output_->AppendText(line + "\n");
     }
 
-    void DrainStream(wxInputStream *stream, wxString &pending, bool machine_stream) {
+    void DrainStream(wxInputStream *stream, std::string &pending, bool machine_stream) {
         if (!stream) return;
         while (stream->CanRead()) {
             char buffer[4096];
             stream->Read(buffer, sizeof buffer);
             size_t count = stream->LastRead();
             if (!count) break;
-            wxString text = wxString::FromUTF8(buffer, count);
-            pending += text;
-            pending.Replace("\r", "\n");
+            pending.append(buffer, count);
             for (;;) {
-                int newline = pending.Find('\n');
-                if (newline == wxNOT_FOUND) break;
-                HandleOutputLine(pending.Left(newline), machine_stream);
-                pending = pending.Mid(newline + 1);
+                size_t newline = pending.find('\n');
+                if (newline == std::string::npos) break;
+                std::string raw_line = pending.substr(0, newline);
+                pending.erase(0, newline + 1);
+                // Strip trailing \r and keep only text after any carriage-return overwrite
+                // so progress updates never flood the log widget.
+                while (!raw_line.empty() && raw_line.back() == '\r')
+                    raw_line.pop_back();
+                size_t last_cr = raw_line.rfind('\r');
+                if (last_cr != std::string::npos)
+                    raw_line.erase(0, last_cr + 1);
+                HandleOutputLine(DecodeLineUtf8(raw_line), machine_stream);
             }
         }
     }
@@ -286,8 +333,11 @@ private:
         elapsed_value_->SetValue("00:00:00");
         eta_value_->SetValue("Estimating...");
         result_value_->Clear();
+        stop_requested_ = false;
+        not_found_ = false;
         SetStatusText("Waiting for device", 0);
         SetStatusText("Starting...", 1);
+
         process_ = new wxProcess(this, ID_SEARCH_PROCESS);
         process_->Redirect();
         wxString gui_option = "--gui";
@@ -299,57 +349,98 @@ private:
             SetStatusText("Could not start search", 1);
             return;
         }
+
         wxOutputStream *child_input = process_->GetOutputStream();
         wxCharBuffer key_utf8 = key.ToUTF8();
         wxCharBuffer address_utf8 = address.ToUTF8();
-        child_input->Write(key_utf8.data(), strlen(key_utf8.data()));
-        child_input->Write("\n", 1);
-        child_input->Write(address_utf8.data(), strlen(address_utf8.data()));
-        child_input->Write("\n", 1);
-        child_input->Close();
-        toolbar_->EnableTool(ID_START_SEARCH, false);
-        toolbar_->EnableTool(ID_STOP_SEARCH, true);
+        bool write_ok = child_input && child_input->IsOk() && key_utf8.data() && address_utf8.data();
+        if (write_ok) {
+            child_input->Write(key_utf8.data(), key_utf8.length());
+            child_input->Write("\n", 1);
+            child_input->Write(address_utf8.data(), address_utf8.length());
+            child_input->Write("\n", 1);
+            write_ok = child_input->IsOk();
+        }
+        if (child_input) child_input->Close();
+        if (!write_ok) {
+            StopProcess(process_id_, true);
+            process_->Detach();
+            process_ = nullptr;
+            process_id_ = 0;
+            SetStatusText("Could not send input to search engine", 1);
+            return;
+        }
+
+        SetControlsRunning(true);
         SetStatusText("Searching", 1);
         output_timer_.Start(100);
     }
 
     void OnStopSearch(wxCommandEvent &) {
         if (!process_ || process_id_ == 0) return;
-        if (!ForceStopProcess(process_id_)) {
+        // Send SIGTERM on first click; escalate to SIGKILL if clicked again.
+        bool force = stop_requested_;
+        if (!StopProcess(process_id_, force)) {
             SetStatusText("Could not stop search", 1);
             return;
         }
         stop_requested_ = true;
-        SetStatusText("Stopping...", 1);
+        SetStatusText(force ? "Force stopping..." : "Stopping...", 1);
     }
 
     void OnOutputTimer(wxTimerEvent &) { DrainOutput(); }
 
     void OnProcessEnded(wxProcessEvent &event) {
         DrainOutput();
-        if (!pending_stdout_.empty()) HandleOutputLine(pending_stdout_, false);
-        if (!pending_stderr_.empty()) HandleOutputLine(pending_stderr_, true);
+        if (!pending_stdout_.empty()) {
+            while (!pending_stdout_.empty() && pending_stdout_.back() == '\r')
+                pending_stdout_.pop_back();
+            size_t last_cr = pending_stdout_.rfind('\r');
+            if (last_cr != std::string::npos)
+                pending_stdout_.erase(0, last_cr + 1);
+            HandleOutputLine(DecodeLineUtf8(pending_stdout_), false);
+        }
+        if (!pending_stderr_.empty()) {
+            while (!pending_stderr_.empty() && pending_stderr_.back() == '\r')
+                pending_stderr_.pop_back();
+            HandleOutputLine(DecodeLineUtf8(pending_stderr_), true);
+        }
         pending_stdout_.clear();
         pending_stderr_.clear();
         output_timer_.Stop();
-        SetStatusText(stop_requested_ ? "Stopped" :
-                      (event.GetExitCode() == 0 ? "Finished" : "Search failed"), 1);
-        eta_value_->SetValue(stop_requested_ ? "Stopped" :
-                             (event.GetExitCode() == 0 ? "Complete" : "—"));
+
+        wxString status_text;
+        wxString eta_text;
+        if (stop_requested_) {
+            status_text = "Stopped";
+            eta_text = "Stopped";
+        } else if (event.GetExitCode() == 0) {
+            status_text = "Found";
+            eta_text = "Complete";
+        } else if (not_found_) {
+            status_text = "Not found";
+            eta_text = "Complete";
+        } else {
+            status_text = "Search failed";
+            eta_text = "—";
+        }
+        SetStatusText(status_text, 1);
+        eta_value_->SetValue(eta_text);
         output_->AppendText("\n");
         delete process_;
         process_ = nullptr;
         process_id_ = 0;
         stop_requested_ = false;
-        toolbar_->EnableTool(ID_START_SEARCH, true);
-        toolbar_->EnableTool(ID_STOP_SEARCH, false);
+        not_found_ = false;
+        SetControlsRunning(false);
     }
 
     void OnClose(wxCloseEvent &event) {
         output_timer_.Stop();
         if (process_ && process_id_ != 0) {
-            ForceStopProcess(process_id_);
-            delete process_;
+            StopProcess(process_id_, true);
+            // Detach so wxWidgets safely reaps and frees the wxProcess object after exit.
+            process_->Detach();
             process_ = nullptr;
             process_id_ = 0;
         }
@@ -368,8 +459,9 @@ private:
     wxProcess *process_ = nullptr;
     long process_id_ = 0;
     bool stop_requested_ = false;
-    wxString pending_stdout_;
-    wxString pending_stderr_;
+    bool not_found_ = false;
+    std::string pending_stdout_;
+    std::string pending_stderr_;
     wxTimer output_timer_;
 };
 

@@ -15,6 +15,10 @@ find_package(wxWidgets REQUIRED COMPONENTS core base)
 include(${wxWidgets_USE_FILE})
 
 add_executable(search_ETH WIN32 src/search_ETH_gui.cpp)
+set_target_properties(search_ETH PROPERTIES
+    CXX_STANDARD 14
+    CXX_STANDARD_REQUIRED YES
+)
 target_link_libraries(search_ETH PRIVATE ${wxWidgets_LIBRARIES})
 add_dependencies(search_ETH search_ETH_cli)
 

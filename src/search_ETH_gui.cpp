@@ -1,4 +1,5 @@
 #include <wx/wx.h>
+#include <wx/aboutdlg.h>
 #include <wx/artprov.h>
 #include <wx/filename.h>
 #include <wx/process.h>
@@ -19,7 +20,9 @@ enum {
     ID_START_SEARCH = wxID_HIGHEST + 1,
     ID_STOP_SEARCH,
     ID_OUTPUT_TIMER,
-    ID_SEARCH_PROCESS
+    ID_SEARCH_PROCESS,
+    ID_HELP_ABOUT,
+    ID_HELP_LICENSE
 };
 
 bool ForceStopProcess(long process_id) {
@@ -43,6 +46,13 @@ public:
         SetStatusText("Waiting for device", 0);
         SetStatusText("Ready", 1);
         SetIconFromPng();
+
+        auto *menu_bar = new wxMenuBar();
+        auto *help_menu = new wxMenu();
+        help_menu->Append(ID_HELP_ABOUT, "&About");
+        help_menu->Append(ID_HELP_LICENSE, "MIT &License");
+        menu_bar->Append(help_menu, "&Help");
+        SetMenuBar(menu_bar);
 
         toolbar_ = CreateToolBar(wxTB_HORIZONTAL | wxTB_TEXT | wxTB_FLAT | wxTB_NODIVIDER);
         toolbar_->AddTool(ID_START_SEARCH, "Search",
@@ -77,6 +87,7 @@ public:
         auto *metrics = new wxFlexGridSizer(2, 8, 8);
         metrics->AddGrowableCol(1, 1);
         AddReadOnlyMetric(panel, metrics, "Keys to search", &candidate_value_, "—");
+        AddReadOnlyMetric(panel, metrics, "Keys per second", &rate_value_, "—");
         AddReadOnlyMetric(panel, metrics, "Time used", &elapsed_value_, "00:00:00");
         AddReadOnlyMetric(panel, metrics, "Estimated time remaining", &eta_value_, "—");
         metrics_box->Add(metrics, 1, wxEXPAND | wxALL, 8);
@@ -101,10 +112,53 @@ public:
         Bind(wxEVT_TOOL, &SearchFrame::OnStopSearch, this, ID_STOP_SEARCH);
         Bind(wxEVT_TIMER, &SearchFrame::OnOutputTimer, this, ID_OUTPUT_TIMER);
         Bind(wxEVT_END_PROCESS, &SearchFrame::OnProcessEnded, this, ID_SEARCH_PROCESS);
+        Bind(wxEVT_MENU, &SearchFrame::OnAbout, this, ID_HELP_ABOUT);
+        Bind(wxEVT_MENU, &SearchFrame::OnLicense, this, ID_HELP_LICENSE);
         Bind(wxEVT_CLOSE_WINDOW, &SearchFrame::OnClose, this);
     }
 
 private:
+    void OnAbout(wxCommandEvent &) {
+        wxAboutDialogInfo info;
+        info.SetName("Search ETH");
+        info.SetVersion("1.0");
+        info.SetDescription("Ethereum private key recovery search tool.");
+        info.SetLicense("MIT License");
+        wxAboutBox(info, this);
+    }
+
+    void OnLicense(wxCommandEvent &) {
+        static const wxString license =
+            "MIT License\n\n"
+            "Copyright (c) 2027 search_ETH_CUDA contributors\n\n"
+            "Permission is hereby granted, free of charge, to any person obtaining a copy\n"
+            "of this software and associated documentation files (the \"Software\"), to deal\n"
+            "in the Software without restriction, including without limitation the rights\n"
+            "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n"
+            "copies of the Software, and to permit persons to whom the Software is\n"
+            "furnished to do so, subject to the following conditions:\n\n"
+            "The above copyright notice and this permission notice shall be included in all\n"
+            "copies or substantial portions of the Software.\n\n"
+            "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n"
+            "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n"
+            "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n"
+            "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n"
+            "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n"
+            "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n"
+            "SOFTWARE.";
+        wxDialog dialog(this, wxID_ANY, "MIT License", wxDefaultPosition, wxSize(620, 460),
+                        wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
+        auto *layout = new wxBoxSizer(wxVERTICAL);
+        auto *text = new wxTextCtrl(&dialog, wxID_ANY, license, wxDefaultPosition,
+                                    wxDefaultSize, wxTE_MULTILINE | wxTE_READONLY | wxTE_DONTWRAP);
+        layout->Add(text, 1, wxEXPAND | wxALL, 10);
+        layout->Add(dialog.CreateButtonSizer(wxOK), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 10);
+        dialog.SetSizerAndFit(layout);
+        dialog.SetSize(wxSize(620, 460));
+        dialog.Centre();
+        dialog.ShowModal();
+    }
+
     static void AddReadOnlyMetric(wxWindow *parent, wxFlexGridSizer *grid,
                                   const wxString &label, wxTextCtrl **control,
                                   const wxString &initial) {
@@ -153,8 +207,15 @@ private:
             } else if (type == "PROGRESS") {
                 int eta_separator = value.Find('|');
                 if (eta_separator != wxNOT_FOUND) {
+                    wxString eta_and_rate = value.Mid(eta_separator + 1);
+                    int rate_separator = eta_and_rate.Find('|');
                     elapsed_value_->SetValue(value.Left(eta_separator));
-                    eta_value_->SetValue(value.Mid(eta_separator + 1));
+                    if (rate_separator != wxNOT_FOUND) {
+                        eta_value_->SetValue(eta_and_rate.Left(rate_separator));
+                        rate_value_->SetValue(eta_and_rate.Mid(rate_separator + 1));
+                    } else {
+                        eta_value_->SetValue(eta_and_rate);
+                    }
                 }
             } else if (type == "ELAPSED") {
                 elapsed_value_->SetValue(value);
@@ -221,6 +282,7 @@ private:
         pending_stdout_.clear();
         pending_stderr_.clear();
         candidate_value_->SetValue("Calculating...");
+        rate_value_->SetValue("—");
         elapsed_value_->SetValue("00:00:00");
         eta_value_->SetValue("Estimating...");
         result_value_->Clear();
@@ -298,6 +360,7 @@ private:
     wxTextCtrl *address_input_ = nullptr;
     wxTextCtrl *output_ = nullptr;
     wxTextCtrl *candidate_value_ = nullptr;
+    wxTextCtrl *rate_value_ = nullptr;
     wxTextCtrl *elapsed_value_ = nullptr;
     wxTextCtrl *eta_value_ = nullptr;
     wxTextCtrl *result_value_ = nullptr;

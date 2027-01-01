@@ -416,11 +416,15 @@ int main(int argc, char **argv) {
             format_duration(remaining, eta, sizeof eta);
             char elapsed_text[40];
             format_duration(elapsed, elapsed_text, sizeof elapsed_text);
+            char rate_text[48];
+            format_count(elapsed > 0 ? (uint64_t)((double)start / elapsed) : 0,
+                         rate_text, sizeof rate_text);
+            strcat(rate_text, " keys/s");
             printf("\rลองแล้ว %.2f%% | ใช้เวลา %s | เหลือประมาณ %s",
                    100.0 * (double)start / (double)total, elapsed_text, eta);
             fflush(stdout);
             if (gui_mode) {
-                fprintf(stderr, "@GUI|PROGRESS|%s|%s\n", elapsed_text, eta);
+                fprintf(stderr, "@GUI|PROGRESS|%s|%s|%s\n", elapsed_text, eta, rate_text);
                 fflush(stderr);
             }
         }
@@ -435,11 +439,15 @@ int main(int argc, char **argv) {
             uint64_t done = i + 1;
             format_duration(elapsed, elapsed_text, sizeof elapsed_text);
             format_duration(elapsed * (double)(total - done) / (double)done, eta, sizeof eta);
+            char rate_text[48];
+            format_count(elapsed > 0 ? (uint64_t)((double)done / elapsed) : 0,
+                         rate_text, sizeof rate_text);
+            strcat(rate_text, " keys/s");
             printf("\rTried %.2f%% | elapsed %s | ETA %s",
                    100.0 * (double)done / (double)total, elapsed_text, eta);
             fflush(stdout);
             if (gui_mode) {
-                fprintf(stderr, "@GUI|PROGRESS|%s|%s\n", elapsed_text, eta);
+                fprintf(stderr, "@GUI|PROGRESS|%s|%s|%s\n", elapsed_text, eta, rate_text);
                 fflush(stderr);
             }
         }

@@ -4,7 +4,15 @@
 #include <wx/process.h>
 #include <wx/stdpaths.h>
 #include <wx/timer.h>
+#include <cerrno>
 #include <cstring>
+#ifdef __WXMSW__
+#include <windows.h>
+#else
+#include <signal.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
 
 namespace {
 enum {
@@ -13,6 +21,15 @@ enum {
     ID_OUTPUT_TIMER,
     ID_SEARCH_PROCESS
 };
+
+bool ForceStopProcess(long process_id) {
+#ifdef __WXMSW__
+    return wxProcess::Kill(process_id, wxSIGKILL, wxKILL_CHILDREN) == wxKILL_OK;
+#else
+    if (kill(static_cast<pid_t>(process_id), SIGKILL) == 0) return true;
+    return errno == ESRCH;
+#endif
+}
 
 class SearchFrame final : public wxFrame {
 public:
@@ -236,9 +253,12 @@ private:
 
     void OnStopSearch(wxCommandEvent &) {
         if (!process_ || process_id_ == 0) return;
+        if (!ForceStopProcess(process_id_)) {
+            SetStatusText("Could not stop search", 1);
+            return;
+        }
+        stop_requested_ = true;
         SetStatusText("Stopping...", 1);
-        wxKillError result = wxProcess::Kill(process_id_, wxSIGTERM, wxKILL_CHILDREN);
-        if (result != wxKILL_OK) SetStatusText("Could not stop search", 1);
     }
 
     void OnOutputTimer(wxTimerEvent &) { DrainOutput(); }
@@ -250,12 +270,15 @@ private:
         pending_stdout_.clear();
         pending_stderr_.clear();
         output_timer_.Stop();
-        SetStatusText(event.GetExitCode() == 0 ? "Finished" : "Stopped or failed", 1);
-        eta_value_->SetValue(event.GetExitCode() == 0 ? "Complete" : "—");
+        SetStatusText(stop_requested_ ? "Stopped" :
+                      (event.GetExitCode() == 0 ? "Finished" : "Search failed"), 1);
+        eta_value_->SetValue(stop_requested_ ? "Stopped" :
+                             (event.GetExitCode() == 0 ? "Complete" : "—"));
         output_->AppendText("\n");
         delete process_;
         process_ = nullptr;
         process_id_ = 0;
+        stop_requested_ = false;
         toolbar_->EnableTool(ID_START_SEARCH, true);
         toolbar_->EnableTool(ID_STOP_SEARCH, false);
     }
@@ -263,7 +286,7 @@ private:
     void OnClose(wxCloseEvent &event) {
         output_timer_.Stop();
         if (process_ && process_id_ != 0) {
-            wxProcess::Kill(process_id_, wxSIGTERM, wxKILL_CHILDREN);
+            ForceStopProcess(process_id_);
             delete process_;
             process_ = nullptr;
             process_id_ = 0;
@@ -281,6 +304,7 @@ private:
     wxToolBar *toolbar_ = nullptr;
     wxProcess *process_ = nullptr;
     long process_id_ = 0;
+    bool stop_requested_ = false;
     wxString pending_stdout_;
     wxString pending_stderr_;
     wxTimer output_timer_;

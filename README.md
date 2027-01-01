@@ -22,6 +22,7 @@ the default compiler is newer, point CMake at GCC 13 as shown below.
 
 ```sh
 cmake -S . -B build \
+  -DCMAKE_CXX_COMPILER=/usr/bin/g++-16 \
   -DCMAKE_CUDA_COMPILER=/home/cyberjuf/cuda-12.6/bin/nvcc \
   -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13
 cmake --build build --config Release

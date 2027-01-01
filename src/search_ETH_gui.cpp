@@ -23,7 +23,9 @@ enum {
     ID_OUTPUT_TIMER,
     ID_SEARCH_PROCESS,
     ID_HELP_ABOUT,
-    ID_HELP_LICENSE
+    ID_HELP_LICENSE,
+    ID_KEY_INPUT,
+    ID_ADDRESS_INPUT
 };
 
 bool StopProcess(long process_id, bool force) {
@@ -82,14 +84,14 @@ public:
 
         fields->Add(new wxStaticText(panel, wxID_ANY, "Private key template"),
                     0, wxALIGN_CENTER_VERTICAL);
-        key_input_ = new wxTextCtrl(panel, wxID_ANY, wxEmptyString,
+        key_input_ = new wxTextCtrl(panel, ID_KEY_INPUT, wxEmptyString,
                                     wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
         key_input_->SetHint("64 hex digits; ? for one digit; trailing * for suffix");
         fields->Add(key_input_, 1, wxEXPAND);
 
         fields->Add(new wxStaticText(panel, wxID_ANY, "Ethereum address"),
                     0, wxALIGN_CENTER_VERTICAL);
-        address_input_ = new wxTextCtrl(panel, wxID_ANY, wxEmptyString,
+        address_input_ = new wxTextCtrl(panel, ID_ADDRESS_INPUT, wxEmptyString,
                                         wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
         address_input_->SetHint("40 hex digits, with optional 0x prefix");
         fields->Add(address_input_, 1, wxEXPAND);
@@ -122,18 +124,11 @@ public:
         root->Add(log_box, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 12);
         panel->SetSizer(root);
 
-        Bind(wxEVT_TOOL, &SearchFrame::OnStartSearch, this, ID_START_SEARCH);
-        Bind(wxEVT_TOOL, &SearchFrame::OnStopSearch, this, ID_STOP_SEARCH);
-        key_input_->Bind(wxEVT_TEXT_ENTER, &SearchFrame::OnStartSearch, this);
-        address_input_->Bind(wxEVT_TEXT_ENTER, &SearchFrame::OnStartSearch, this);
-        Bind(wxEVT_TIMER, &SearchFrame::OnOutputTimer, this, ID_OUTPUT_TIMER);
-        Bind(wxEVT_END_PROCESS, &SearchFrame::OnProcessEnded, this, ID_SEARCH_PROCESS);
-        Bind(wxEVT_MENU, &SearchFrame::OnAbout, this, ID_HELP_ABOUT);
-        Bind(wxEVT_MENU, &SearchFrame::OnLicense, this, ID_HELP_LICENSE);
-        Bind(wxEVT_CLOSE_WINDOW, &SearchFrame::OnClose, this);
     }
 
 private:
+    wxDECLARE_EVENT_TABLE();
+
     void OnAbout(wxCommandEvent &) {
         wxAboutDialogInfo info;
         info.SetName("Search ETH");
@@ -464,6 +459,18 @@ private:
     std::string pending_stderr_;
     wxTimer output_timer_;
 };
+
+wxBEGIN_EVENT_TABLE(SearchFrame, wxFrame)
+    EVT_TOOL(ID_START_SEARCH, SearchFrame::OnStartSearch)
+    EVT_TOOL(ID_STOP_SEARCH, SearchFrame::OnStopSearch)
+    EVT_TEXT_ENTER(ID_KEY_INPUT, SearchFrame::OnStartSearch)
+    EVT_TEXT_ENTER(ID_ADDRESS_INPUT, SearchFrame::OnStartSearch)
+    EVT_TIMER(ID_OUTPUT_TIMER, SearchFrame::OnOutputTimer)
+    EVT_END_PROCESS(ID_SEARCH_PROCESS, SearchFrame::OnProcessEnded)
+    EVT_MENU(ID_HELP_ABOUT, SearchFrame::OnAbout)
+    EVT_MENU(ID_HELP_LICENSE, SearchFrame::OnLicense)
+    EVT_CLOSE(SearchFrame::OnClose)
+wxEND_EVENT_TABLE()
 
 class SearchApp final : public wxApp {
 public:

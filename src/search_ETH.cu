@@ -269,10 +269,13 @@ int main(int argc, char **argv) {
     char kbuf[128], abuf[128];
     const char *key_arg = NULL;
     const char *address_arg = NULL;
+    int gui_mode = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;
+        } else if (strcmp(argv[i], "--gui") == 0) {
+            gui_mode = 1;
         } else if (strcmp(argv[i], "-H") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "Option -H requires a private key template.\n");
@@ -359,8 +362,12 @@ int main(int argc, char **argv) {
     cuda_ok(cudaGetDeviceProperties(&device_props, device_id));
     printf("Backend: %s (device %d, compute capability %d.%d)\n",
            device_props.name, device_id, device_props.major, device_props.minor);
+    if (gui_mode)
+        fprintf(stderr, "@GUI|DEVICE|%s (device %d, compute capability %d.%d)\n",
+                device_props.name, device_id, device_props.major, device_props.minor);
 #else
     puts("Backend: CPU (built without CUDA)");
+    if (gui_mode) fprintf(stderr, "@GUI|DEVICE|CPU (built without CUDA)\n");
 #endif
 
     job J; memset(&J, 0, sizeof J); J.base.inf = 1;
@@ -384,6 +391,8 @@ int main(int argc, char **argv) {
     char total_text[40];
     format_count(total, total_text, sizeof total_text);
     printf("ต้องลองสูงสุด %s แบบ (%llu)\n", total_text, (unsigned long long)total);
+    if (gui_mode)
+        fprintf(stderr, "@GUI|TOTAL|%s|%llu\n", total_text, (unsigned long long)total);
     const std::chrono::steady_clock::time_point search_start = std::chrono::steady_clock::now();
 
 #ifdef __CUDACC__
@@ -410,6 +419,10 @@ int main(int argc, char **argv) {
             printf("\rลองแล้ว %.2f%% | ใช้เวลา %s | เหลือประมาณ %s",
                    100.0 * (double)start / (double)total, elapsed_text, eta);
             fflush(stdout);
+            if (gui_mode) {
+                fprintf(stderr, "@GUI|PROGRESS|%s|%s\n", elapsed_text, eta);
+                fflush(stderr);
+            }
         }
     }
     hit = found;
@@ -425,6 +438,10 @@ int main(int argc, char **argv) {
             printf("\rTried %.2f%% | elapsed %s | ETA %s",
                    100.0 * (double)done / (double)total, elapsed_text, eta);
             fflush(stdout);
+            if (gui_mode) {
+                fprintf(stderr, "@GUI|PROGRESS|%s|%s\n", elapsed_text, eta);
+                fflush(stderr);
+            }
         }
     }
 #endif
@@ -432,10 +449,16 @@ int main(int argc, char **argv) {
     char elapsed_text[40];
     format_duration(elapsed_seconds(search_start), elapsed_text, sizeof elapsed_text);
     printf("\nSearch time: %s\n", elapsed_text);
-    if (hit == UINT64_MAX) { puts("ไม่พบ ตรวจตำแหน่ง ? และแอดเดรสอีกครั้ง"); return 1; }
+    if (gui_mode) fprintf(stderr, "@GUI|ELAPSED|%s\n", elapsed_text);
+    if (hit == UINT64_MAX) {
+        puts("ไม่พบ ตรวจตำแหน่ง ? และแอดเดรสอีกครั้ง");
+        if (gui_mode) fprintf(stderr, "@GUI|RESULT|NOT_FOUND\n");
+        return 1;
+    }
     char out[65]; strcpy(out, key);
     for (int i = 0, h = 0; i < 64; i++)
         if (key[i] == '?') out[i] = "0123456789abcdef"[(hit >> (4 * h++)) & 15];
     printf("\nพบแล้ว: %s\n", out);
+    if (gui_mode) fprintf(stderr, "@GUI|RESULT|%s\n", out);
     return 0;
 }

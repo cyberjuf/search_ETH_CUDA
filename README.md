@@ -13,6 +13,7 @@ never share it.
 - CMake 3.18 or newer
 - CUDA Toolkit 12.6 (or a compatible CUDA Toolkit)
 - A CUDA-capable NVIDIA GPU and a supported host C++ compiler
+- wxWidgets 3.2 or newer (GTK on Linux)
 
 CUDA 12.6 does not support host GCC versions newer than 13. On systems where
 the default compiler is newer, point CMake at GCC 13 as shown below.
@@ -26,10 +27,19 @@ cmake -S . -B build \
 cmake --build build --config Release
 ```
 
-The executable is `build/search_ETH` on Linux. If your CUDA Toolkit is
-installed elsewhere, set `CMAKE_CUDA_COMPILER` to its `nvcc` path. You can
-also omit both compiler options when your CUDA and host compiler are already
-on the default search path and are compatible.
+The GUI executable is `build/search_ETH` on Linux, and the command line search
+engine is `build/search_ETH_cli`. CMake copies `Search_ETH.png` beside the GUI
+for its window icon. If your CUDA Toolkit is installed elsewhere, set
+`CMAKE_CUDA_COMPILER` to its `nvcc` path. You can also omit both compiler
+options when your CUDA and host compiler are already on the default search
+path and are compatible.
+
+On Wayland desktops, install the desktop entry and icon so the shell can match
+the app window to its icon:
+
+```sh
+cmake --install build --prefix "$HOME/.local"
+```
 
 To build the CPU version directly:
 
@@ -47,12 +57,15 @@ with an error if no usable NVIDIA GPU is available.
 ./build/search_ETH
 ```
 
-Use `--help` to see command line options. `-H PRIVATE_KEY` supplies the key
-template and `-a ETH_ADDRESS` supplies the Ethereum address. If either option
-is omitted, the program prompts for that input:
+The GUI takes the key template and Ethereum address in its input fields. It
+shows the active CPU/GPU device, candidate count, elapsed time, ETA, full
+recovered private key, and detailed search log. Its toolbar has icon buttons
+for Search and Stop. To use the command line
+version, run `search_ETH_cli`; it accepts `--help`,
+`-H PRIVATE_KEY`, and `-a ETH_ADDRESS`:
 
 ```sh
-./build/search_ETH \
+./build/search_ETH_cli \
   -H '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abc??f' \
   -a '0x0123456789abcdef0123456789abcdef01234567'
 ```

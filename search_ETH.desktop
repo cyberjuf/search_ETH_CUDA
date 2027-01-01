@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Search ETH
+Comment=Recover missing hexadecimal digits in an Ethereum private key
+Exec=search_ETH
+Icon=search_ETH
+Terminal=false
+Categories=Utility;
+StartupWMClass=search_ETH
